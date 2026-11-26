@@ -6,7 +6,8 @@
 <title>Cntrl+Z</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Cinzel:wght@700;900&family=Playfair+Display:wght@900&display=swap" rel="stylesheet">
+<link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=Cinzel:wght@700;900&family=Playfair+Display:wght@900&display=swap" onload="this.onload=null;this.rel='stylesheet'">
+<noscript><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cinzel:wght@700;900&family=Playfair+Display:wght@900&display=swap"></noscript>
 <style>
   :root { --bg:#07070c; --fg:#e8e8ee; --accent:#ff2d55; --muted:#9a9aaa; }
   * { box-sizing: border-box; }
@@ -121,10 +122,6 @@
 </div>
 
 <script type="module">
-  import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
-  import { getFirestore, collection, addDoc, serverTimestamp, query, orderBy, limit, onSnapshot }
-    from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
-
   const firebaseConfig = {
     apiKey: "AIzaSyDjdCOyndtLnEHrwQ4xrEGqzIXuLZinJOA",
     authDomain: "cntrlz-98b09.firebaseapp.com",
@@ -134,8 +131,58 @@
     appId: "1:769377891822:web:af3de9b401db94e2fd8aff"
   };
 
-  const db = getFirestore(initializeApp(firebaseConfig));
-  const col = collection(db, "recuerdos");
+  /* Firestore por su API web (REST): sin SDK, sin gstatic ni CDN externos */
+  const BASE = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents`;
+  const KEY = encodeURIComponent(firebaseConfig.apiKey);
+
+  async function pedir(url, opciones, intentos = 3) {
+    let ultimo;
+    for (let i = 0; i < intentos; i++) {
+      const ctl = new AbortController();
+      const to = setTimeout(() => ctl.abort(), 12000);
+      try {
+        const r = await fetch(url, { ...opciones, signal: ctl.signal });
+        clearTimeout(to);
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        return await r.json();
+      } catch (e) {
+        clearTimeout(to);
+        ultimo = e;
+        await new Promise(res => setTimeout(res, 1200 * (i + 1)));
+      }
+    }
+    throw ultimo;
+  }
+
+  function guardarRecuerdo(t) {
+    return pedir(`${BASE}/recuerdos?key=${KEY}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ fields: {
+        texto: { stringValue: t },
+        fecha: { timestampValue: new Date().toISOString() }
+      }})
+    });
+  }
+
+  async function leerRecuerdos() {
+    const datos = await pedir(`${BASE}:runQuery?key=${KEY}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ structuredQuery: {
+        from: [{ collectionId: "recuerdos" }],
+        orderBy: [{ field: { fieldPath: "fecha" }, direction: "DESCENDING" }],
+        limit: 100
+      }})
+    });
+    return datos.filter(d => d.document).map(d => {
+      const f = d.document.fields || {};
+      return {
+        texto: (f.texto && f.texto.stringValue) || "",
+        fecha: f.fecha && f.fecha.timestampValue ? new Date(f.fecha.timestampValue) : null
+      };
+    });
+  }
 
   const $ = id => document.getElementById(id);
   const rnd = (a, b) => a + Math.random() * (b - a);
@@ -293,8 +340,16 @@
   }
   generarFondo();
   if (!reducido) timerFondo = setTimeout(ciclo, 450);
-  let tResize;
-  addEventListener("resize", () => { clearTimeout(tResize); tResize = setTimeout(generarFondo, 250); });
+
+  /* En celular, la barra del navegador cambia la altura al hacer scroll:
+     solo regeneramos el fondo si cambia el ancho */
+  let tResize, anchoPrev = innerWidth;
+  addEventListener("resize", () => {
+    if (innerWidth === anchoPrev) return;
+    anchoPrev = innerWidth;
+    clearTimeout(tResize);
+    tResize = setTimeout(generarFondo, 250);
+  });
 
   /* =========================================================
      SONIDOS (generados con Web Audio, sin archivos)
@@ -465,7 +520,6 @@
   ========================================================= */
   const texto = $("recuerdo"), btn = $("borrar");
   let pendiente = "";
-  let escuchando = false;
 
   texto.addEventListener("input", sonidoTecla);
 
@@ -494,16 +548,21 @@
     }, 2000);
   });
 
-  $("cerrar").addEventListener("click", async () => {
+  $("cerrar").addEventListener("click", () => {
     $("error").classList.remove("show");
-    try {
-      await addDoc(col, { texto: pendiente.slice(0, 500), fecha: serverTimestamp() });
-    } catch (e) { console.error(e); }
+    const t = pendiente.slice(0, 500);
     texto.value = "";
     pendiente = "";
     btn.disabled = false;
     $("archivo").classList.add("show");
-    escuchar();
+    // Aparece al instante para quien lo escribió; se guarda en segundo plano
+    const local = { texto: t, fecha: null };
+    locales.unshift(local);
+    pintarLista();
+    guardarRecuerdo(t)
+      .then(() => { locales = locales.filter(x => x !== local); return refrescar(); })
+      .catch(console.error);
+    iniciarListado();
     $("archivo").scrollIntoView({ behavior: "smooth" });
   });
 
@@ -516,23 +575,50 @@
     romperPantalla(x, y);
   });
 
-  function escuchar() {
-    if (escuchando) return;
-    escuchando = true;
-    const q = query(col, orderBy("fecha", "desc"), limit(100));
-    onSnapshot(q, snap => {
-      const ul = $("lista");
-      ul.innerHTML = "";
-      snap.forEach(d => {
-        const { texto, fecha } = d.data();
-        const li = document.createElement("li");
-        li.textContent = texto;
-        const small = document.createElement("small");
-        small.textContent = fecha ? fecha.toDate().toLocaleString("es-MX") : "ahora";
-        li.appendChild(small);
-        ul.appendChild(li);
-      });
-    });
+  /* Listado: se actualiza solo cada 6 segundos mientras la pestaña está visible */
+  let locales = [], delServidor = [], cargado = false, fallo = false, temporizador = null;
+
+  function pintarLista() {
+    const ul = $("lista");
+    ul.innerHTML = "";
+    const todos = [...locales, ...delServidor];
+    if (!todos.length) {
+      const li = document.createElement("li");
+      li.textContent = fallo && !cargado
+        ? "No se pudo cargar el archivo. Revisa tu conexión."
+        : cargado ? "" : "Cargando archivo...";
+      if (li.textContent) ul.appendChild(li);
+      return;
+    }
+    for (const r of todos) {
+      const li = document.createElement("li");
+      li.textContent = r.texto;
+      const small = document.createElement("small");
+      small.textContent = r.fecha ? r.fecha.toLocaleString("es-MX") : "ahora";
+      li.appendChild(small);
+      ul.appendChild(li);
+    }
+  }
+
+  async function refrescar() {
+    try {
+      delServidor = await leerRecuerdos();
+      cargado = true; fallo = false;
+    } catch (e) {
+      fallo = true;
+      console.error(e);
+    }
+    pintarLista();
+  }
+
+  function iniciarListado() {
+    if (temporizador) return;
+    pintarLista();
+    const ciclo = async () => {
+      if (!document.hidden) await refrescar();
+      temporizador = setTimeout(ciclo, 6000);
+    };
+    ciclo();
   }
 </script>
 </body>
